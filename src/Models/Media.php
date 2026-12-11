@@ -5,11 +5,15 @@ namespace Moox\Media\Models;
 use Astrotomic\Translatable\Contracts\Translatable as TranslatableContract;
 use Astrotomic\Translatable\Translatable;
 use Exception;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\MorphTo;
 use Illuminate\Support\Facades\DB;
-use Moox\Localization\Models\Localization;
+use Moox\Core\Models\Concerns\HasScopedModel;
+use Moox\Core\Support\Scopes\ScopeValue;
+use Moox\Media\Support\HtmlableMedia;
+use Moox\Media\Support\MediaDeliveryConversions;
+use Moox\Media\Support\MediaLocaleResolver;
 use Moox\Media\Traits\HasMediaUsable;
-use Spatie\Image\Enums\Fit;
 use Spatie\MediaLibrary\HasMedia;
 use Spatie\MediaLibrary\InteractsWithMedia;
 use Spatie\MediaLibrary\MediaCollections\Models\Media as BaseMedia;
@@ -24,10 +28,11 @@ use Spatie\MediaLibrary\MediaCollections\Models\Media as BaseMedia;
  * @property string|null $uploader_type
  * @property int|string|null $original_model_id
  * @property string|null $original_model_type
+ * @property ScopeValue|string|null $scope
  */
 class Media extends BaseMedia implements HasMedia, TranslatableContract
 {
-    use HasMediaUsable, InteractsWithMedia, Translatable;
+    use HasMediaUsable, HasScopedModel, InteractsWithMedia, Translatable;
 
     public $translatedAttributes = ['name', 'title', 'alt', 'description', 'internal_note'];
 
@@ -59,44 +64,64 @@ class Media extends BaseMedia implements HasMedia, TranslatableContract
         return $this->morphTo();
     }
 
-    public function collection()
+    public function collection(): BelongsTo
     {
         return $this->belongsTo(MediaCollection::class, 'media_collection_id');
     }
 
+    /**
+     * Rendering entrypoint (Spatie-compatible API, Moox delivery by default).
+     *
+     * No conversion → delivery profile `web`. Explicit conversion → admin/preview `<img>`.
+     * Use `->profile(...)` for app-defined profiles such as mail (wins over conversion).
+     *
+     * @see https://spatie.be/docs/laravel-medialibrary/v11/advanced-usage/rendering-media
+     *
+     * @param  string|array<string, mixed>  $extraAttributes
+     */
+    public function img(string $conversionName = '', $extraAttributes = []): HtmlableMedia
+    {
+        $htmlableMedia = new HtmlableMedia($this);
+
+        if ($conversionName !== '') {
+            $htmlableMedia->conversion($conversionName);
+        }
+
+        if (is_array($extraAttributes) && $extraAttributes !== []) {
+            $htmlableMedia->attributes($extraAttributes);
+        }
+
+        return $htmlableMedia;
+    }
+
     public function registerMediaConversions(?BaseMedia $media = null): void
     {
-        $this->addMediaConversion('thumbnail')
-            ->nonQueued()
-            ->fit(Fit::Contain, 150, 150);
+        // WP-compatible sizes + config-driven delivery profiles (no upscale by default).
+        // Legacy alias: preview === medium (kept for existing admin/API clients).
+        MediaDeliveryConversions::register($this, $media);
 
-        $this->addMediaConversion('preview')
-            ->nonQueued()
-            ->width(300);
+        if ($media === null || MediaDeliveryConversions::isRaster($media)) {
+            if ($media === null || MediaDeliveryConversions::canProduceWidth($media, 300)) {
+                $this->addMediaConversion('preview')
+                    ->nonQueued()
+                    ->width(300);
+            }
+        }
+    }
 
-        $this->addMediaConversion('medium_large')
-            ->nonQueued()
-            ->width(768);
-
-        $this->addMediaConversion('large')
-            ->nonQueued()
-            ->width(1024)
-            ->quality(80);
-
-        $this->addMediaConversion('1536')
-            ->nonQueued()
-            ->width(1536)
-            ->quality(80);
-
-        $this->addMediaConversion('2048')
-            ->nonQueued()
-            ->width(2048)
-            ->quality(80);
+    /**
+     * Library items are self-attached (model_type/model_id point at this Media row) so
+     * InteractsWithMedia can register conversions. Skipping deleteAllMedia() avoids
+     * infinite recursion on delete; MediaObserver still removes files for this row.
+     */
+    public function shouldDeletePreservingMedia(): bool
+    {
+        return true;
     }
 
     protected static function booted()
     {
-        parent::boot();
+        parent::booted();
 
         static::saving(function ($media) {
             if ($media->exists && $media->getOriginal('write_protected')) {
@@ -171,35 +196,9 @@ class Media extends BaseMedia implements HasMedia, TranslatableContract
                     $collection = MediaCollection::with('translations')->find($media->media_collection_id);
 
                     if ($collection) {
-                        $defaultLocale = config('app.locale');
+                        $newCollectionName = app(MediaLocaleResolver::class)->collectionName($collection);
 
-                        if (class_exists(Localization::class)) {
-                            $localization = Localization::query()
-                                ->where('is_default', true)
-                                ->where('is_active_admin', true)
-                                ->with('language')
-                                ->first();
-
-                            if ($localization) {
-                                $defaultLocale = $localization->getAttribute('locale_variant') ?: $localization->language->alpha2;
-                            }
-                        }
-
-                        $translation = $collection->translations->firstWhere('locale', $defaultLocale);
-                        $newCollectionName = null;
-
-                        if ($translation && ! empty($translation->getAttribute('name'))) {
-                            $newCollectionName = $translation->getAttribute('name');
-                        } else {
-                            if ($collection->translations->isNotEmpty()) {
-                                $firstTranslation = $collection->translations->first();
-                                $newCollectionName = $firstTranslation->getAttribute('name');
-                            } else {
-                                $newCollectionName = $collection->name ?? null;
-                            }
-                        }
-
-                        if ($collectionChanged || ! empty($newCollectionName)) {
+                        if ($collectionChanged || filled($newCollectionName)) {
                             $media->collection_name = $newCollectionName;
                         }
                     } else {

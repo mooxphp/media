@@ -9,9 +9,10 @@ use Filament\Forms\Components\Select;
 use Filament\Forms\Components\SpatieMediaLibraryFileUpload;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
+use Filament\Forms\Components\Toggle;
 use Filament\Infolists\Components\TextEntry;
 use Filament\Notifications\Notification;
-use Filament\Resources\Resource;
+use Filament\Schemas\Components\Callout;
 use Filament\Schemas\Components\Grid;
 use Filament\Schemas\Components\Section;
 use Filament\Schemas\Components\View;
@@ -23,20 +24,25 @@ use Filament\Tables\Filters\SelectFilter;
 use Filament\Tables\Table;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
-use Moox\Core\Traits\Base\BaseInResource;
+use Illuminate\Support\HtmlString;
+use Moox\Core\Entities\BaseResource;
+use Moox\Core\Support\Resources\Concerns\HasScopedChildResource;
 use Moox\Media\Models\Media;
 use Moox\Media\Models\MediaCollection;
-use Moox\Media\Resources\MediaResource\Pages;
+use Moox\Media\Models\MediaTranslation;
 use Moox\Media\Resources\MediaResource\Pages\ListMedia;
+use Moox\Media\Support\MediaLocaleResolver;
+use Moox\Media\Support\MediaUploadOptions;
+use Moox\Media\Support\MediaUploadService;
 use Moox\Media\Tables\Columns\CustomImageColumn;
-use Spatie\MediaLibrary\MediaCollections\FileAdderFactory;
 
-class MediaResource extends Resource
+class MediaResource extends BaseResource
 {
-    use BaseInResource;
+    use HasScopedChildResource;
 
     protected static ?string $model = Media::class;
 
@@ -54,7 +60,7 @@ class MediaResource extends Resource
         return config('media.plural_model_label');
     }
 
-    public static function getNavigationGroup(): ?string
+    protected static function resolveDefaultNavigationGroup(): ?string
     {
         return config('media.navigation_group');
     }
@@ -85,25 +91,63 @@ class MediaResource extends Resource
                 ->imageEditor(fn ($record) => ! $record->write_protected)
                 ->downloadable(fn ($record) => ! $record->write_protected)
                 ->deletable(fn ($record) => ! $record->write_protected)
+                ->disabled(fn ($record): bool => (bool) $record?->getOriginal('write_protected')
+                    || ! Auth::user()?->can('update', $record))
                 ->openable()
                 ->afterStateUpdated(function ($state, $record) {
                     if ($state && $record) {
                         try {
-                            $fileHash = hash_file('sha256', $state->getRealPath());
-                            $fileName = $state->getClientOriginalName();
+                            /** @var Media|null $oldMedia */
+                            $oldMedia = $record instanceof Media
+                                ? $record
+                                : $record->getFirstMedia();
 
-                            $existingMedia = Media::query()->whereHas('translations', function ($query) use ($fileName) {
-                                $query->where('name', $fileName);
-                            })->orWhere(function ($query) use ($fileHash) {
-                                $query->where('custom_properties->file_hash', $fileHash);
-                            })->first();
+                            if (! $oldMedia instanceof Media) {
+                                throw new \RuntimeException('No media record available to replace.');
+                            }
 
-                            if ($existingMedia) {
+                            if (! Auth::user()?->can('update', $oldMedia)) {
+                                Notification::make()
+                                    ->danger()
+                                    ->title(__('media::fields.operation_error'))
+                                    ->body(__('media::fields.file_operation_error', ['fileName' => $oldMedia->file_name]))
+                                    ->persistent()
+                                    ->send();
+
+                                return;
+                            }
+
+                            if ($oldMedia->getOriginal('write_protected')) {
+                                Notification::make()
+                                    ->danger()
+                                    ->title(__('media::fields.operation_error'))
+                                    ->body(__('media::fields.file_operation_error', ['fileName' => $oldMedia->file_name]))
+                                    ->persistent()
+                                    ->send();
+
+                                return;
+                            }
+
+                            $oldFileNameForNotification = $oldMedia->file_name ?? 'unknown';
+
+                            $result = app(MediaUploadService::class)->replace(
+                                $oldMedia,
+                                $state,
+                                new MediaUploadOptions(
+                                    locale: app()->getLocale(),
+                                    scopeQuery: fn ($query) => static::scopeQuery($query),
+                                    applyDefaults: function (Media $media): void {
+                                        static::applyScopedDefaults($media);
+                                    },
+                                ),
+                            );
+
+                            if ($result->isDuplicate()) {
                                 Notification::make()
                                     ->warning()
                                     ->title(__('media::fields.duplicate_file'))
                                     ->body(__('media::fields.duplicate_file_message', [
-                                        'fileName' => $fileName,
+                                        'fileName' => $result->fileName ?? $state->getClientOriginalName(),
                                     ]))
                                     ->persistent()
                                     ->send();
@@ -111,136 +155,12 @@ class MediaResource extends Resource
                                 return;
                             }
 
-                            $oldMedia = null;
-                            $oldMediaId = null;
-
-                            if ($record instanceof \Spatie\MediaLibrary\MediaCollections\Models\Media) {
-                                $oldMedia = $record;
-                                $oldMediaId = $record->getKey();
-                            } else {
-                                $oldMedia = $record->getFirstMedia();
-                                $oldMediaId = $oldMedia !== null ? $oldMedia->getKey() : null;
-                            }
-
-                            $originalFileName = pathinfo($oldMedia?->file_name, PATHINFO_FILENAME);
-                            $newFileName = pathinfo($state->getClientOriginalName(), PATHINFO_FILENAME);
-
-                            $isEdit = preg_match('/-v\d+$/', $newFileName);
-
-                            $usables = [];
-                            if ($oldMediaId && ! $isEdit) {
-                                $usables = DB::table('media_usables')
-                                    ->where('media_id', $oldMediaId)
-                                    ->get()
-                                    ->map(function ($item) {
-                                        return (array) $item;
-                                    })
-                                    ->toArray();
-                            }
-
-                            if ($oldMediaId && ! $isEdit) {
-                                DB::table('media')->where('id', $oldMediaId)->delete();
-                            }
-
-                            $model = new Media;
-                            $model->exists = true;
-
-                            $fileAdder = app(FileAdderFactory::class)->create($model, $state);
-                            $collection = $oldMedia ? $oldMedia->collection_name : $record->collection_name;
-                            /** @var Media $media */
-                            $media = $fileAdder->preservingOriginal()->toMediaCollection($collection);
-
-                            $title = $newFileName;
-                            $media->setAttribute('title', $title);
-                            $media->setAttribute('alt', $title);
-                            $media->setAttribute('uploader_type', Auth::user() !== null ? get_class(Auth::user()) : null);
-                            $media->setAttribute('uploader_id', Auth::id());
-
-                            $media->setCustomProperty('file_hash', $fileHash);
-
-                            if ($isEdit && $oldMedia) {
-                                $media->setAttribute('original_model_type', $oldMedia->getAttribute('original_model_type'));
-                                $media->setAttribute('original_model_id', $oldMedia->getAttribute('original_model_id'));
-                            } else {
-                                $media->setAttribute('original_model_type', Media::class);
-                                $media->setAttribute('original_model_id', $media->getKey());
-                            }
-
-                            $media->setAttribute('model_id', $media->getKey());
-                            $media->setAttribute('model_type', Media::class);
-
-                            if (str_starts_with($media->mime_type, 'image/')) {
-                                [$width, $height] = getimagesize($media->getPath());
-                                $media->setCustomProperty('dimensions', [
-                                    'width' => $width,
-                                    'height' => $height,
-                                ]);
-                            }
-
-                            $media->save();
-
-                            if (! $isEdit) {
-                                foreach ($usables as $usable) {
-                                    DB::table('media_usables')->insert([
-                                        'media_id' => $media->getKey(),
-                                        'media_usable_id' => $usable['media_usable_id'],
-                                        'media_usable_type' => $usable['media_usable_type'],
-                                        'created_at' => now(),
-                                        'updated_at' => now(),
-                                    ]);
-
-                                    // Update the model with the new media data
-                                    $model = $usable['media_usable_type']::find($usable['media_usable_id']);
-                                    if ($model) {
-                                        foreach ($model->getAttributes() as $field => $value) {
-                                            $jsonData = json_decode($value, true);
-
-                                            if (! is_array($jsonData)) {
-                                                continue;
-                                            }
-
-                                            if (isset($jsonData['file_name']) && $jsonData['file_name'] === $oldMedia->file_name) {
-                                                $model->{$field} = json_encode([
-                                                    'file_name' => $media->file_name,
-                                                    'title' => $media->getAttribute('title'),
-                                                    'description' => $media->getAttribute('description'),
-                                                    'internal_note' => $media->getAttribute('internal_note'),
-                                                    'alt' => $media->getAttribute('alt'),
-                                                ]);
-
-                                                continue;
-                                            }
-
-                                            $changed = false;
-                                            foreach ($jsonData as $key => $item) {
-                                                if (is_array($item) && isset($item['file_name']) && $item['file_name'] === $oldMedia->file_name) {
-                                                    $jsonData[$key] = [
-                                                        'file_name' => $media->file_name,
-                                                        'title' => $media->getAttribute('title'),
-                                                        'description' => $media->getAttribute('description'),
-                                                        'internal_note' => $media->getAttribute('internal_note'),
-                                                        'alt' => $media->getAttribute('alt'),
-                                                    ];
-                                                    $changed = true;
-                                                }
-                                            }
-
-                                            if ($changed) {
-                                                $model->{$field} = json_encode($jsonData);
-                                            }
-                                        }
-
-                                        $model->save();
-                                    }
-                                }
-                            }
-
                             Notification::make()
                                 ->success()
-                                ->title($isEdit
+                                ->title($result->wasEdited()
                                     ? __('media::fields.edit_file_success', ['fileName' => $state->getClientOriginalName()])
                                     : __('media::fields.replace_file_success', [
-                                        'oldFileName' => $oldMedia->file_name ?? 'unknown',
+                                        'oldFileName' => $oldFileNameForNotification,
                                         'newFileName' => $state->getClientOriginalName(),
                                     ]))
                                 ->send();
@@ -261,6 +181,12 @@ class MediaResource extends Resource
                         }
                     }
                 }),
+
+            View::make('media::components.media-preview')
+                ->columnSpanFull()
+                ->visible(fn ($record): bool => config('media.modal.resource.show_pdf_preview', true)
+                    && $record !== null
+                    && ($record->mime_type ?? '') === 'application/pdf'),
 
             Section::make()
                 ->schema([
@@ -336,46 +262,29 @@ class MediaResource extends Resource
                                     ]);
                                 }),
 
+                            TextEntry::make('id')
+                                ->label(__('media::fields.id'))
+                                ->state(fn ($record) => (string) $record->getKey())
+                                ->copyable()
+                                ->color('gray'),
+
                             Select::make('media_collection_id')
                                 ->label(__('media::fields.collection'))
                                 ->disabled(fn ($record) => $record?->getOriginal('write_protected'))
                                 ->options(function ($record, $livewire) {
+                                    $localeResolver = app(MediaLocaleResolver::class);
                                     $currentLang = $livewire->lang ?? app()->getLocale();
 
+                                    /** @var Collection<int, MediaCollection> $collections */
                                     $collections = MediaCollection::query()
                                         ->with('translations')
                                         ->get();
 
-                                    $options = [];
-                                    foreach ($collections as $collection) {
-                                        $name = null;
-
-                                        $translation = $collection->translations()->where('locale', $currentLang)->first();
-
-                                        if ($translation && ! empty($translation->name)) {
-                                            $name = $translation->name;
-                                        } else {
-                                            if (class_exists(\Moox\Localization\Models\Localization::class)) {
-                                                $defaultLocale = optional(\Moox\Localization\Models\Localization::query()
-                                                    ->where('is_default', true)
-                                                    ->first()?->language)->alpha2 ?? config('app.locale');
-
-                                                $translation = $collection->translations()->where('locale', $defaultLocale)->first();
-                                                if ($translation && ! empty($translation->name)) {
-                                                    $name = $translation->name;
-                                                }
-                                            }
-
-                                            if (empty($name)) {
-                                                $anyTranslation = $collection->translations()->whereNotNull('name')->first();
-                                                $name = $anyTranslation->name ?? 'Collection #'.$collection->getKey();
-                                            }
-                                        }
-
-                                        $options[$collection->id] = $name;
-                                    }
-
-                                    return $options;
+                                    return $collections
+                                        ->mapWithKeys(fn (MediaCollection $collection): array => [
+                                            $collection->id => $localeResolver->collectionName($collection, $currentLang),
+                                        ])
+                                        ->all();
                                 })
                                 ->default(fn ($record) => $record->media_collection_id)
                                 ->afterStateUpdated(function ($state, $record) {
@@ -387,99 +296,49 @@ class MediaResource extends Resource
                                         $record->save();
                                     }
                                 }),
+
+                            static::getScopeSelectField()
+                                ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
                         ]),
                 ])
                 ->columnSpanFull(),
+
+            Callout::make()
+                ->warning()
+                ->description(fn ($livewire): string => __('media::fields.no_translation_yet', [
+                    'locale' => static::displayLocaleLabel($livewire),
+                ]))
+                ->columnSpanFull()
+                ->visible(fn ($record, $livewire): bool => static::isMissingTranslationForCurrentLocale($record, $livewire)),
 
             Section::make(__('media::fields.metadata'))
                 ->schema([
                     TextInput::make('name')
                         ->label(__('media::fields.name'))
-                        ->required()
                         ->live(onBlur: true)
-                        ->afterStateHydrated(function ($component, $state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                $component->state($translation !== null ? ($translation->getAttribute('name') ?? '') : '');
-                            }
-                        })
-                        ->afterStateUpdated(function ($state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                if ($translation) {
-                                    $translation->name = $state;
-                                    $translation->save();
-                                }
-                            }
-                        })
+                        ->afterStateHydrated(fn ($component, $state, $record, $livewire) => static::hydrateTranslatedState($component, $record, $livewire, 'name'))
+                        ->afterStateUpdated(fn ($state, $record, $livewire) => static::persistTranslatedState($state, $record, $livewire, 'name'))
                         ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
 
                     TextInput::make('title')
                         ->label(__('media::fields.title'))
                         ->live(onBlur: true)
-                        ->afterStateHydrated(function ($component, $state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                $component->state($translation !== null ? ($translation->getAttribute('title') ?? '') : '');
-                            }
-                        })
-                        ->afterStateUpdated(function ($state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                if ($translation) {
-                                    $translation->title = $state;
-                                    $translation->save();
-                                }
-                            }
-                        })
+                        ->afterStateHydrated(fn ($component, $state, $record, $livewire) => static::hydrateTranslatedState($component, $record, $livewire, 'title'))
+                        ->afterStateUpdated(fn ($state, $record, $livewire) => static::persistTranslatedState($state, $record, $livewire, 'title'))
                         ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
 
                     TextInput::make('alt')
                         ->label(__('media::fields.alt_text'))
                         ->live(onBlur: true)
-                        ->afterStateHydrated(function ($component, $state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                $component->state($translation !== null ? ($translation->getAttribute('alt') ?? '') : '');
-                            }
-                        })
-                        ->afterStateUpdated(function ($state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                if ($translation) {
-                                    $translation->alt = $state;
-                                    $translation->save();
-                                }
-                            }
-                        })
+                        ->afterStateHydrated(fn ($component, $state, $record, $livewire) => static::hydrateTranslatedState($component, $record, $livewire, 'alt'))
+                        ->afterStateUpdated(fn ($state, $record, $livewire) => static::persistTranslatedState($state, $record, $livewire, 'alt'))
                         ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
 
                     Textarea::make('description')
                         ->label(__('media::fields.description'))
                         ->live(onBlur: true)
-                        ->afterStateHydrated(function ($component, $state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                $component->state($translation !== null ? ($translation->getAttribute('description') ?? '') : '');
-                            }
-                        })
-                        ->afterStateUpdated(function ($state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                if ($translation) {
-                                    $translation->description = $state;
-                                    $translation->save();
-                                }
-                            }
-                        })
+                        ->afterStateHydrated(fn ($component, $state, $record, $livewire) => static::hydrateTranslatedState($component, $record, $livewire, 'description'))
+                        ->afterStateUpdated(fn ($state, $record, $livewire) => static::persistTranslatedState($state, $record, $livewire, 'description'))
                         ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
                 ])
                 ->columnSpanFull()
@@ -491,27 +350,22 @@ class MediaResource extends Resource
                     TextInput::make('internal_note')
                         ->live(onBlur: true)
                         ->dehydrated(false)
-                        ->afterStateHydrated(function ($component, $state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                $component->state($translation !== null ? ($translation->getAttribute('internal_note') ?? '') : '');
-                            }
-                        })
-                        ->afterStateUpdated(function ($state, $record, $livewire) {
-                            if ($record && method_exists($record, 'translations')) {
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-                                if ($translation) {
-                                    $translation->internal_note = $state;
-                                    $translation->save();
-                                }
-                            }
-                        })
+                        ->afterStateHydrated(fn ($component, $state, $record, $livewire) => static::hydrateTranslatedState($component, $record, $livewire, 'internal_note'))
+                        ->afterStateUpdated(fn ($state, $record, $livewire) => static::persistTranslatedState($state, $record, $livewire, 'internal_note'))
                         ->disabled(fn ($record) => $record?->getOriginal('write_protected')),
                 ])
                 ->columnSpanFull()
                 ->collapsed(),
+
+            Section::make(__('media::fields.delivery_variants'))
+                ->schema([
+                    View::make('media::components.variants'),
+                ])
+                ->columnSpanFull()
+                ->collapsible()
+                ->collapsed()
+                ->visible(fn ($record): bool => $record !== null
+                    && str_starts_with((string) ($record->mime_type ?? ''), 'image/')),
 
             View::make('media::components.usage-modal'),
         ]);
@@ -522,10 +376,14 @@ class MediaResource extends Resource
         $columns = [];
 
         $livewire = $table->getLivewire();
-        if (property_exists($livewire, 'isGridView') && $livewire->isGridView) {
+
+        $table->recordTitle(fn ($record, $livewire): string => static::displayTitleForRecord($record, $livewire));
+
+        if ($livewire instanceof ListMedia && $livewire->isGridView) {
             $columns[] = Stack::make([
                 CustomImageColumn::make('file')
                     ->alignment('center')
+                    ->imageHeight('auto')
                     ->extraImgAttributes(function ($record, $livewire) {
                         $baseStyle = str_starts_with($record->mime_type, 'image/')
                             ? 'width: 100%; height: auto; min-width: 150px; max-width: 250px; aspect-ratio: 1/1; object-fit: cover;'
@@ -670,7 +528,7 @@ class MediaResource extends Resource
                     return $record->name ?: '-';
                 })
                 ->extraAttributes(fn ($record) => [
-                    'style' => $record->translations()->where('locale', request()->get('lang', app()->getLocale()))->whereNotNull('name')->exists()
+                    'style' => $record->translations()->where('locale', request()->input('lang', app()->getLocale()))->whereNotNull('name')->exists()
                         ? ''
                         : 'color: var(--gray-500);',
                 ]);
@@ -678,6 +536,8 @@ class MediaResource extends Resource
             $columns[] = TextColumn::make('collection.name')
                 ->label(__('media::fields.collection'))
                 ->searchable();
+
+            $columns[] = static::getScopeTableColumn();
 
             $columns[] = TextColumn::make('mime_type')
                 ->label(__('media::fields.mime_type'))
@@ -760,14 +620,12 @@ class MediaResource extends Resource
 
                         foreach ($livewire->selected as $id) {
                             try {
-                                $media = Media::query()->find($id);
+                                $media = static::scopeQuery(Media::query())->find($id);
                                 if (! $media) {
                                     continue;
                                 }
 
-                                $user = Auth::user();
-                                /** @phpstan-ignore method.notFound (Laravel User implements Authorizable::can()) */
-                                if ($user === null || ! $user->can('delete', $media)) {
+                                if (! Auth::user()?->can('delete', $media)) {
                                     $protectedCount++;
 
                                     continue;
@@ -779,9 +637,6 @@ class MediaResource extends Resource
                                     continue;
                                 }
 
-                                if (method_exists($media, 'deletePreservingMedia')) {
-                                    $media->deletePreservingMedia();
-                                }
                                 $media->delete();
                                 $successCount++;
                             } catch (\Exception $e) {
@@ -824,8 +679,59 @@ class MediaResource extends Resource
                             return redirect(static::getUrl('index'));
                         }
                     }),
+
+                Action::make('regenerateDeliverySelected')
+                    ->label(function ($livewire) {
+                        $count = count($livewire->selected);
+
+                        return $count > 0
+                            ? __('media::fields.regenerate_delivery')." ({$count})"
+                            : __('media::fields.regenerate_delivery');
+                    })
+                    ->icon('heroicon-m-arrow-path')
+                    ->color('gray')
+                    ->schema([
+                        Toggle::make('force')
+                            ->label(__('media::fields.regenerate_delivery_force'))
+                            ->helperText(__('media::fields.regenerate_delivery_force_help'))
+                            ->default(false),
+                    ])
+                    ->modalHeading(__('media::fields.regenerate_delivery'))
+                    ->modalSubmitActionLabel(__('media::fields.regenerate_delivery_submit'))
+                    ->modalCancelActionLabel(__('media::fields.cancel'))
+                    ->visible(fn ($livewire) => $livewire->isGridView && $livewire->isSelecting && ! empty($livewire->selected))
+                    ->action(function (array $data, $livewire): void {
+                        static::regenerateDeliveryForIds(
+                            array_map('strval', $livewire->selected),
+                            (bool) ($data['force'] ?? false),
+                        );
+                    }),
             ])
             ->bulkActions([
+                static::getAssignScopeBulkAction()
+                    ->visible(fn ($livewire) => ! (property_exists($livewire, 'isGridView') ? $livewire->isGridView : false)),
+                BulkAction::make('regenerateDelivery')
+                    ->label(__('media::fields.regenerate_delivery'))
+                    ->icon('heroicon-m-arrow-path')
+                    ->color('gray')
+                    ->schema([
+                        Toggle::make('force')
+                            ->label(__('media::fields.regenerate_delivery_force'))
+                            ->helperText(__('media::fields.regenerate_delivery_force_help'))
+                            ->default(false),
+                    ])
+                    ->modalHeading(function (Collection $records) {
+                        return __('media::fields.regenerate_delivery').' ('.$records->count().' '.trans_choice('media::fields.file|files', $records->count()).')';
+                    })
+                    ->modalSubmitActionLabel(__('media::fields.regenerate_delivery_submit'))
+                    ->modalCancelActionLabel(__('media::fields.cancel'))
+                    ->visible(fn ($livewire) => ! (property_exists($livewire, 'isGridView') ? $livewire->isGridView : false))
+                    ->action(function (Collection $records, array $data): void {
+                        static::regenerateDeliveryForIds(
+                            $records->modelKeys(),
+                            (bool) ($data['force'] ?? false),
+                        );
+                    }),
                 BulkAction::make('delete')
                     ->label(__('media::fields.delete_selected'))
                     ->icon('heroicon-m-trash')
@@ -845,9 +751,7 @@ class MediaResource extends Resource
 
                         foreach ($records as $media) {
                             try {
-                                $user = Auth::user();
-                                /** @phpstan-ignore method.notFound (Laravel User implements Authorizable::can()) */
-                                if ($user === null || ! $user->can('delete', $media)) {
+                                if (! Auth::user()?->can('delete', $media)) {
                                     $protectedCount++;
 
                                     continue;
@@ -859,9 +763,6 @@ class MediaResource extends Resource
                                     continue;
                                 }
 
-                                if (method_exists($media, 'deletePreservingMedia')) {
-                                    $media->deletePreservingMedia();
-                                }
                                 $media->delete();
                                 $successCount++;
                             } catch (\Exception $e) {
@@ -904,38 +805,11 @@ class MediaResource extends Resource
                     ->icon('')
                     ->label('')
                     ->slideOver()
-                    ->modalHeading(function ($record, $livewire) {
-                        $lang = $livewire->lang ?? app()->getLocale();
-
-                        if (method_exists($record, 'translations')) {
-                            $translation = $record->translations()->where('locale', $lang)->first();
-                            if ($translation && ! empty($translation->name)) {
-                                return $translation->name;
-                            }
-                        }
-
-                        return $record->name ?: 'No name';
-                    })
+                    ->modalHeading(fn ($record, $livewire): string => static::displayTitleForRecord($record, $livewire))
                     ->modalSubmitAction(false)
                     ->modalCancelActionLabel(__('media::fields.cancel'))
                     ->authorize('view')
                     ->extraModalFooterActions([
-                        Action::make('save_translation')
-                            ->label(__('media::fields.save_translation'))
-                            ->color('success')
-                            ->icon('heroicon-m-language')
-                            ->visible(function ($record, $livewire) {
-                                if (! $record || ! method_exists($record, 'translations')) {
-                                    return false;
-                                }
-                                $lang = $livewire->lang ?? app()->getLocale();
-                                $translation = $record->translations()->where('locale', $lang)->first();
-
-                                return ! $translation;
-                            })
-                            ->action(function ($record, $livewire) {
-                                $livewire->saveTranslationFromForm($record->id);
-                            }),
                         Action::make('delete')
                             ->label(__('media::fields.delete_file'))
                             ->color('danger')
@@ -950,7 +824,9 @@ class MediaResource extends Resource
                                 $title = $record->getAttribute('title') ?: $record->getAttribute('name');
                                 if ($title === null || $title === '') {
                                     $first = $record->translations()->first();
-                                    $title = $first ? ($first->getAttribute('title') ?: $first->getAttribute('name')) : null;
+                                    $title = $first instanceof MediaTranslation
+                                        ? ($first->getAttribute('title') ?: $first->getAttribute('name'))
+                                        : null;
                                 }
                                 $title = $title ?: $record->file_name;
 
@@ -986,15 +862,13 @@ class MediaResource extends Resource
 
                                 $description[] = __('media::fields.delete_file_description');
 
-                                return new \Illuminate\Support\HtmlString(implode("\n", array_map(fn ($item) => (string) $item, $description)));
+                                return new HtmlString(implode("\n", array_map(fn ($item) => (string) $item, $description)));
                             })
                             ->modalSubmitActionLabel(__('media::fields.yes_delete'))
                             ->modalCancelActionLabel(__('media::fields.cancel'))
                             ->hidden(function (Media $record) {
-                                $user = Auth::user();
-
-                                /** @phpstan-ignore method.notFound (Laravel User implements Authorizable::can()) */
-                                return $user === null || ! $user->can('delete', $record) || $record->getOriginal('write_protected');
+                                return ! Auth::user()?->can('delete', $record)
+                                    || $record->getOriginal('write_protected');
                             })
                             ->before(function ($record) {
                                 try {
@@ -1022,7 +896,6 @@ class MediaResource extends Resource
                             ->action(function ($record) {
                                 try {
                                     $fileName = $record->file_name;
-                                    $record->deletePreservingMedia();
                                     $record->delete();
 
                                     Notification::make()
@@ -1089,7 +962,7 @@ class MediaResource extends Resource
                 SelectFilter::make('uploader')
                     ->label(__('media::fields.uploaded_by'))
                     ->options(function () {
-                        $uploaderTypes = Media::query()
+                        $uploaderTypes = static::scopeQuery(Media::query())
                             ->distinct()
                             ->whereNotNull('uploader_type')
                             ->pluck('uploader_type')
@@ -1098,10 +971,12 @@ class MediaResource extends Resource
                         $options = [];
 
                         foreach ($uploaderTypes as $type) {
-                            /** @var \Illuminate\Database\Eloquent\Builder<Media> $uploaderQuery */
-                            $uploaderQuery = Media::query()
+                            /** @var Builder<Media> $uploaderQuery */
+                            $uploaderQuery = static::scopeQuery(Media::query())
                                 ->where('uploader_type', $type)
                                 ->whereNotNull('uploader_id');
+
+                            /** @var Collection<int, Media> $mediaItems */
                             $mediaItems = $uploaderQuery->with('uploader')->get();
 
                             /** @var array<string, string> $uploaders */
@@ -1186,7 +1061,7 @@ class MediaResource extends Resource
                 SelectFilter::make('collection_name')
                     ->label(__('media::fields.collection'))
                     ->options(function () {
-                        return Media::query()
+                        return static::scopeQuery(Media::query())
                             ->distinct()
                             ->pluck('collection_name', 'collection_name')
                             ->filter()
@@ -1210,20 +1085,160 @@ class MediaResource extends Resource
             ]);
     }
 
-    public static function getRelations(): array
-    {
-        return [];
-    }
-
     public static function getPages(): array
     {
         return [
-            'index' => Pages\ListMedia::route('/'),
+            'index' => ListMedia::route('/'),
         ];
     }
 
     public static function getNavigationBadge(): ?string
     {
-        return (string) static::getModel()::query()->count();
+        return static::resolveScopedNavigationBadge();
+    }
+
+    /**
+     * @param  list<int|string>  $ids
+     */
+    protected static function regenerateDeliveryForIds(array $ids, bool $force = false): void
+    {
+        $filtered = array_values(array_filter(
+            array_map(static fn (int|string $id): string => (string) $id, $ids),
+            static fn (string $id): bool => $id !== '',
+        ));
+
+        if ($filtered === []) {
+            return;
+        }
+
+        $parameters = [
+            '--ids' => $filtered,
+        ];
+
+        if ($force) {
+            $parameters['--force'] = true;
+        }
+
+        Artisan::call('media:regenerate-delivery', $parameters);
+
+        Notification::make()
+            ->success()
+            ->title(__('media::fields.regenerate_delivery_queued'))
+            ->body(trans_choice('media::fields.regenerate_delivery_queued_body', count($filtered), ['count' => count($filtered)]))
+            ->send();
+    }
+
+    protected static function displayLocaleLabel(mixed $livewire): string
+    {
+        $resolver = app(MediaLocaleResolver::class);
+        $locale = (is_object($livewire) && isset($livewire->lang) && filled($livewire->lang))
+            ? (string) $livewire->lang
+            : $resolver->currentLocale();
+
+        return $resolver->displayLocaleName($locale);
+    }
+
+    protected static function displayTitleForRecord(mixed $record, mixed $livewire = null): string
+    {
+        if (! $record instanceof Media) {
+            return __('media::fields.no_title');
+        }
+
+        $resolver = app(MediaLocaleResolver::class);
+        $locale = (is_object($livewire) && isset($livewire->lang) && filled($livewire->lang))
+            ? (string) $livewire->lang
+            : $resolver->currentLocale();
+
+        $translation = $resolver->findTranslation($record, $locale);
+        if ($translation !== null && filled($translation->getAttribute('name'))) {
+            return (string) $translation->getAttribute('name');
+        }
+
+        $fallback = $resolver->fallbackMediaName($record);
+
+        return $fallback !== '' ? $fallback : __('media::fields.no_title');
+    }
+
+    protected static function isMissingTranslationForCurrentLocale(mixed $record, mixed $livewire): bool
+    {
+        if (! $record || ! method_exists($record, 'translations')) {
+            return false;
+        }
+
+        $resolver = app(MediaLocaleResolver::class);
+        $locale = (is_object($livewire) && isset($livewire->lang) && filled($livewire->lang))
+            ? (string) $livewire->lang
+            : $resolver->currentLocale();
+
+        return $resolver->findTranslation($record, $locale) === null;
+    }
+
+    protected static function hydrateTranslatedState($component, $record, $livewire, string $attribute): void
+    {
+        if (! $record || ! method_exists($record, 'translations')) {
+            return;
+        }
+
+        $resolver = app(MediaLocaleResolver::class);
+        $locale = $livewire->lang ?: $resolver->currentLocale();
+        $translation = $resolver->findTranslation($record, $locale);
+        $value = $translation !== null ? $translation->getAttribute($attribute) : null;
+
+        if ($attribute === 'name' && ! filled($value)) {
+            $component->state($resolver->fallbackMediaName($record));
+
+            return;
+        }
+
+        $component->state($translation !== null ? (string) ($value ?? '') : '');
+    }
+
+    protected static function persistTranslatedState(mixed $state, $record, $livewire, string $attribute): void
+    {
+        if (! $record || ! method_exists($record, 'translateOrNew')) {
+            return;
+        }
+
+        if ($record->getOriginal('write_protected')) {
+            return;
+        }
+
+        $resolver = app(MediaLocaleResolver::class);
+        $preferred = $livewire->lang ?: $resolver->currentLocale();
+        $locale = $resolver->matchingLocale($record, $preferred) ?? $resolver->canonicalLocale((string) $preferred);
+        $hadTranslation = $resolver->findTranslation($record, $preferred) !== null;
+        $translation = $record->translateOrNew($locale);
+        $fallbackName = $resolver->fallbackMediaName($record);
+
+        if ($attribute === 'name') {
+            $name = is_string($state) ? trim($state) : '';
+
+            if ($name === '') {
+                $name = $fallbackName;
+            }
+
+            if ($name === '') {
+                return;
+            }
+
+            // Prefill alone must not create a translation row — only a real edit.
+            if (! $hadTranslation && $name === $fallbackName) {
+                return;
+            }
+
+            $translation->name = $name;
+            $translation->save();
+            $record->unsetRelation('translations');
+
+            return;
+        }
+
+        if (! $hadTranslation && ! filled($translation->getAttribute('name'))) {
+            $translation->name = $fallbackName !== '' ? $fallbackName : null;
+        }
+
+        $translation->{$attribute} = is_string($state) && trim($state) === '' ? null : $state;
+        $translation->save();
+        $record->unsetRelation('translations');
     }
 }

@@ -2,16 +2,19 @@
 
 namespace Moox\Media\Resources\MediaResource\Pages;
 
+use Exception;
 use Filament\Actions\Action;
 use Filament\Forms\Components\FileUpload;
 use Filament\Forms\Components\Select;
 use Filament\Notifications\Notification;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Moox\Core\Entities\Items\Draft\Pages\BaseListDrafts;
-use Moox\Localization\Models\Localization;
 use Moox\Media\Models\Media;
 use Moox\Media\Models\MediaCollection;
 use Moox\Media\Resources\MediaResource;
-use Spatie\MediaLibrary\MediaCollections\FileAdderFactory;
+use Moox\Media\Support\MediaLocaleResolver;
+use Moox\Media\Support\MediaUploadOptions;
+use Moox\Media\Support\MediaUploadService;
 
 class ListMedia extends BaseListDrafts
 {
@@ -34,70 +37,15 @@ class ListMedia extends BaseListDrafts
         parent::mount();
         $this->isGridView = session('media_grid_view', true);
 
-        $defaultLocale = Localization::query()
-            ->where('is_default', true)
-            ->where('is_active_admin', true)
-            ->first();
-
-        $defaultLang = $defaultLocale
-            ? ($defaultLocale->getAttribute('locale_variant') ?: $defaultLocale->language->alpha2)
-            : config('app.locale');
-
-        $this->lang = request()->query('lang', $defaultLang);
-    }
-
-    public function saveTranslationFromForm($recordId)
-    {
-        $record = Media::query()->find($recordId);
-
-        if ($record && method_exists($record, 'translateOrNew')) {
-            $lang = $this->lang ?? app()->getLocale();
-            $translation = $record->translateOrNew($lang);
-
-            $formData = [];
-            if (! empty($this->mountedActions)) {
-                foreach ($this->mountedActions as $action) {
-                    if (isset($action['data'])) {
-                        $formData = $action['data'];
-                        break;
-                    }
-                }
-            }
-
-            $translationMapping = [
-                'name' => 'name',
-                'title' => 'title',
-                'alt' => 'alt',
-                'description' => 'description',
-                'internal_note' => 'internal_note',
-            ];
-
-            if (empty($formData['name'])) {
-                Notification::make()
-                    ->title(__('media::fields.validation_error'))
-                    ->body(__('media::fields.name_required'))
-                    ->danger()
-                    ->send();
-
-                return;
-            }
-
-            foreach ($translationMapping as $formField => $dbField) {
-                if (isset($formData[$formField])) {
-                    $translation->$dbField = $formData[$formField];
-                }
-            }
-
-            $translation->save();
-
-            Notification::make()
-                ->title(__('media::fields.translation_saved'))
-                ->body(__('media::fields.translation_saved_message', ['lang' => $lang]))
-                ->success()
-                ->send();
-
-            $this->dispatch('$refresh');
+        $requestLang = request()->query('lang') ?? request()->input('lang');
+        if (is_string($requestLang) && $requestLang !== '') {
+            $this->lang = $requestLang;
+        } elseif ($this->lang === '') {
+            $this->lang = app(MediaLocaleResolver::class)->adminDefaultLocale();
         }
+
+        $this->syncLangToRequest();
+        app(MediaLocaleResolver::class)->syncApplicationLocale();
     }
 
     public function toggleView(): void
@@ -124,53 +72,30 @@ class ListMedia extends BaseListDrafts
             Action::make('upload')
                 ->label(__('media::fields.upload_file'))
                 ->icon(config('media.upload.resource.icon'))
+                ->authorize('create', Media::class)
+                // Fresh modal session: otherwise processedHashes silently skips re-uploads
+                // (including DB duplicates) without a notification.
+                ->beforeFormFilled(function (): void {
+                    $this->processedHashes = [];
+                })
                 ->schema([
                     Select::make('media_collection_id')
                         ->label(__('media::fields.collection'))
                         ->options(function () {
+                            $localeResolver = app(MediaLocaleResolver::class);
                             $currentLang = $this->lang ?? app()->getLocale();
 
+                            /** @var EloquentCollection<int, MediaCollection> $collections */
                             $collections = MediaCollection::query()
                                 ->with('translations')
                                 ->get();
 
-                            $options = [];
-                            foreach ($collections as $collection) {
-                                $translation = $collection->translations()->where('locale', $currentLang)->first();
-
-                                if ($translation && ! empty($translation->name)) {
-                                    $name = $translation->name;
-                                } else {
-                                    if (class_exists(Localization::class)) {
-                                        $defaultLocale = Localization::query()
-                                            ->where('is_default', true)
-                                            ->where('is_active_admin', true)
-                                            ->with('language')
-                                            ->first();
-
-                                        if ($defaultLocale) {
-                                            $defaultLang = $defaultLocale->getAttribute('locale_variant') ?: $defaultLocale->language->alpha2;
-                                            $fallbackTranslation = $collection->translations()->where('locale', $defaultLang)->first();
-                                            if ($fallbackTranslation && ! empty($fallbackTranslation->name)) {
-                                                $name = $fallbackTranslation->name;
-                                            }
-                                        }
-                                    }
-
-                                    if (empty($name)) {
-                                        $anyTranslation = $collection->translations()->whereNotNull('name')->first();
-                                        $name = $anyTranslation?->name;
-                                    }
-
-                                    if (empty($name)) {
-                                        $name = __('media::fields.uncategorized');
-                                    }
-                                }
-
-                                $options[$collection->id] = trim((string) $name);
-                            }
-
-                            return array_filter($options, fn ($value) => ! empty($value));
+                            return $collections
+                                ->mapWithKeys(fn (MediaCollection $collection): array => [
+                                    $collection->id => $localeResolver->collectionName($collection, $currentLang),
+                                ])
+                                ->filter(fn (string $name): bool => filled($name))
+                                ->all();
                         })
                         ->default(MediaCollection::query()->first()?->id)
                         ->searchable()
@@ -187,12 +112,13 @@ class ListMedia extends BaseListDrafts
                         ->maxFiles(config('media.upload.resource.max_files'))
                         ->minFiles(config('media.upload.resource.min_files'))
                         ->acceptedFileTypes(config('media.upload.resource.accepted_file_types'))
-                        ->imageResizeMode(config('media.upload.resource.image_resize_mode'))
-                        ->imageCropAspectRatio(config('media.upload.resource.image_crop_aspect_ratio'))
-                        ->imageResizeTargetWidth(config('media.upload.resource.image_resize_target_width'))
-                        ->imageResizeTargetHeight(config('media.upload.resource.image_resize_target_height'))
+                        ->automaticallyResizeImagesMode(config('media.upload.resource.image_resize_mode'))
+                        ->imageAspectRatio(config('media.upload.resource.image_crop_aspect_ratio'))
+                        ->automaticallyCropImagesToAspectRatio(filled(config('media.upload.resource.image_crop_aspect_ratio')))
+                        ->automaticallyResizeImagesToWidth(config('media.upload.resource.image_resize_target_width'))
+                        ->automaticallyResizeImagesToHeight(config('media.upload.resource.image_resize_target_height'))
                         ->imageEditor(config('media.upload.resource.image_editor.enabled'))
-                        ->imageEditorAspectRatios(config('media.upload.resource.image_editor.aspect_ratios'))
+                        ->imageEditorAspectRatioOptions(config('media.upload.resource.image_editor.aspect_ratios'))
                         ->imageEditorViewportWidth(config('media.upload.resource.image_editor.viewport_width'))
                         ->imageEditorViewportHeight(config('media.upload.resource.image_editor.viewport_height'))
                         ->imageEditorMode(config('media.upload.resource.image_editor.mode'))
@@ -203,118 +129,99 @@ class ListMedia extends BaseListDrafts
                         ->previewable(config('media.upload.resource.show_preview'))
                         ->reorderable(config('media.upload.resource.reorderable'))
                         ->appendFiles(config('media.upload.resource.append_files'))
+                        // Do not clear FileUpload state mid-batch: that cancels sibling
+                        // uploads when multiple files are selected. Deduplicate via hash.
                         ->afterStateUpdated(function ($state, $get) {
                             if (! $state) {
                                 return;
                             }
 
+                            $localeResolver = app(MediaLocaleResolver::class);
+                            $uploadLang = $this->lang ?: $localeResolver->adminDefaultLocale();
                             $collectionId = $get('media_collection_id');
-                            $collection = MediaCollection::with('translations')->find($collectionId);
+                            $uploadedCount = 0;
+                            $duplicateNames = [];
+                            $files = is_array($state) ? $state : [$state];
+                            $uploadService = app(MediaUploadService::class);
+                            $scopeQuery = fn ($query) => static::getResource()::scopeQuery($query);
 
-                            $collectionName = __('media::fields.uncategorized');
-                            if ($collection) {
-                                $defaultLang = config('app.locale');
+                            foreach ($files as $tempFile) {
+                                try {
+                                    if (! auth()->user()?->can('create', Media::class)) {
+                                        Notification::make()
+                                            ->danger()
+                                            ->title(__('media::fields.file_upload_error'))
+                                            ->send();
 
-                                $localization = Localization::query()
-                                    ->where('is_default', true)
-                                    ->where('is_active_admin', true)
-                                    ->with('language')
-                                    ->first();
+                                        break;
+                                    }
 
-                                if ($localization) {
-                                    $defaultLang = $localization->getAttribute('locale_variant') ?: $localization->language->alpha2;
-                                }
+                                    $probePath = method_exists($tempFile, 'getRealPath') ? $tempFile->getRealPath() : null;
+                                    $probeHash = is_string($probePath) && is_file($probePath)
+                                        ? hash_file('sha256', $probePath)
+                                        : false;
 
-                                $translation = $collection->translations->firstWhere('locale', $defaultLang);
+                                    // Re-entrancy within the same FilePond batch: skip quietly.
+                                    if (is_string($probeHash) && in_array($probeHash, $this->processedHashes, true)) {
+                                        continue;
+                                    }
 
-                                if ($translation && ! empty($translation->name)) {
-                                    $collectionName = $translation->name;
-                                } elseif ($collection->translations->isNotEmpty()) {
-                                    $collectionName = $collection->translations->first()->getAttribute('name') ?? __('media::fields.uncategorized');
-                                } elseif (method_exists($collection, 'translate')) {
-                                    $translation = $collection->translate($defaultLang);
-                                    $collectionName = $translation !== null ? ($translation->getAttribute('name') ?? __('media::fields.uncategorized')) : __('media::fields.uncategorized');
+                                    $result = $uploadService->upload($tempFile, new MediaUploadOptions(
+                                        mediaCollectionId: $collectionId ? (int) $collectionId : null,
+                                        locale: $uploadLang,
+                                        scopeQuery: $scopeQuery,
+                                        applyDefaults: function (Media $media): void {
+                                            static::getResource()::applyScopedDefaults($media);
+                                        },
+                                    ));
+
+                                    if (is_string($result->fileHash)) {
+                                        $this->processedHashes[] = $result->fileHash;
+                                    }
+
+                                    if ($result->isDuplicate()) {
+                                        $duplicateNames[] = $result->fileName ?? (
+                                            method_exists($tempFile, 'getClientOriginalName')
+                                                ? $tempFile->getClientOriginalName()
+                                                : ''
+                                        );
+
+                                        continue;
+                                    }
+
+                                    if ($result->wasCreated()) {
+                                        $uploadedCount++;
+                                    }
+                                } catch (Exception $e) {
+                                    report($e);
+
+                                    Notification::make()
+                                        ->danger()
+                                        ->title(__('media::fields.file_upload_error'))
+                                        ->send();
                                 }
                             }
 
-                            $defaultLang = optional(Localization::query()
-                                ->where('is_default', true)
-                                ->first()?->language)->alpha2 ?? config('app.locale');
+                            if ($duplicateNames !== []) {
+                                $uniqueNames = array_values(array_unique($duplicateNames));
 
-                            $uploadLang = $this->lang ?? $defaultLang;
+                                Notification::make()
+                                    ->warning()
+                                    ->title(__('media::fields.duplicate_file'))
+                                    ->body(__('media::fields.duplicate_file_message', [
+                                        'fileName' => implode(', ', $uniqueNames),
+                                    ]))
+                                    ->persistent()
+                                    ->send();
+                            }
 
-                            foreach ($state as $tempFile) {
-                                $fileHash = hash_file('sha256', $tempFile->getRealPath());
+                            if ($uploadedCount > 0) {
+                                $this->resetTable();
 
-                                if (in_array($fileHash, $this->processedHashes)) {
-                                    continue;
-                                }
-
-                                $fileName = $tempFile->getClientOriginalName();
-
-                                $existingMedia = Media::query()->whereHas('translations', function ($query) use ($fileName) {
-                                    $query->where('name', $fileName);
-                                })->orWhere(function ($query) use ($fileHash) {
-                                    $query->where('custom_properties->file_hash', $fileHash);
-                                })->first();
-
-                                if ($existingMedia) {
-                                    Notification::make()
-                                        ->warning()
-                                        ->title(__('media::fields.duplicate_file'))
-                                        ->body(__('media::fields.duplicate_file_message', [
-                                            'fileName' => $fileName,
-                                        ]))
-                                        ->persistent()
-                                        ->send();
-
-                                    continue;
-                                }
-
-                                $previousLocale = app()->getLocale();
-                                app()->setLocale($uploadLang);
-
-                                $model = new Media;
-                                $model->exists = true;
-
-                                $fileAdder = app(FileAdderFactory::class)->create($model, $tempFile);
-                                /** @var Media $media */
-                                $media = $fileAdder->preservingOriginal()->toMediaCollection($collectionName);
-
-                                $media->media_collection_id = $collectionId;
-                                $media->collection_name = $collectionName;
-                                $media->save();
-
-                                $title = pathinfo($tempFile->getClientOriginalName(), PATHINFO_FILENAME);
-
-                                $translation = $media->translateOrNew($uploadLang);
-                                $translation->setAttribute('name', $fileName);
-                                $translation->setAttribute('title', $title);
-                                $translation->setAttribute('alt', $title);
-                                $translation->save();
-                                /** @phpstan-ignore method.notFound (Laravel auth() returns Guard with user()) */
-                                $user = auth()->user();
-                                $media->uploader_type = $user ? get_class($user) : null;
-                                /** @phpstan-ignore method.notFound (Laravel auth() returns Guard with id()) */
-                                $media->uploader_id = auth()->id();
-                                $media->original_model_type = Media::class;
-                                $media->original_model_id = $media->getKey();
-                                $media->model_id = $media->getKey();
-                                $media->model_type = Media::class;
-
-                                $media->setCustomProperty('file_hash', $fileHash);
-
-                                if (str_starts_with($media->mime_type, 'image/')) {
-                                    [$width, $height] = getimagesize($media->getPath());
-                                    $media->setCustomProperty('dimensions', [
-                                        'width' => $width,
-                                        'height' => $height,
-                                    ]);
-                                }
-
-                                $media->save();
-                                $this->processedHashes[] = $fileHash;
-                                app()->setLocale($previousLocale);
+                                Notification::make()
+                                    ->success()
+                                    ->title(__('media::fields.file_uploaded_success'))
+                                    ->send();
                             }
                         }),
                 ])
